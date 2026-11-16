@@ -3,7 +3,7 @@
 # Original Author: Theodore Tasman
 # Additional Authors: Taiyo Molessa
 # Creation Date: 2025-01-30
-# Last Modified: 2026-11-11
+# Last Modified: 2026-11-13
 # Organization: PSU UAS
 
 """
@@ -85,7 +85,10 @@ class Controller:
 
         self.logger = SafeLogger(logger)
 
-        self.master: mavutil.mavfile = mavutil.mavlink_connection(connection_string, baud=baud)  # type: ignore
+        if connection_string.startswith("tcp:"):
+            self.master: mavutil.mavfile = FailFastMavTCP(connection_string[4:]) # type: ignore
+        else:
+            self.master: mavutil.mavfile = mavutil.mavlink_connection(connection_string, baud=baud)  # type: ignore
 
         response = self.master.wait_heartbeat(
             blocking=True, timeout=self.TIMEOUT_DURATION
@@ -115,6 +118,7 @@ class Controller:
         # new clock sync variables
         self.__last_received = {}
         self.__clock_synchronizer = ClockSynchronizer()
+        self.__timesync_lock = asyncio.Lock()
 
         # clock sync variables
         self.timesync = timesync
@@ -158,7 +162,6 @@ class Controller:
             self.logger.debug("[Controller] Message pump started")
         
         if self.timesync:
-            await self.sync_clocks()
             if self.__clock_sync_task is None:
                 self.__clock_sync_task = asyncio.create_task(self.clock_synchronizer())
                 self.logger.debug("[Controller] Clock synchronizer started")
@@ -192,6 +195,10 @@ class Controller:
         if self.pub:
             self.pub.close()
             self.logger.debug("[Controller] Publisher closed")
+
+        if self.master:
+            self.master.close()
+            self.logger.debug("[Controller] MAVLink connection closed")
 
         self.logger.info("[Controller] Shutdown complete")
 
@@ -288,7 +295,7 @@ class Controller:
             while self.__running.is_set():
                 try:
                     # use run_in_executor to make recv_match async
-                    mav_msg = await loop.run_in_executor(None, lambda: self.master.recv_match(blocking=True))
+                    mav_msg = await loop.run_in_executor(None, lambda: self.master.recv_match(blocking=True, timeout=0.5))
 
                     if mav_msg:
                         received_ns = time.monotonic_ns()
@@ -310,7 +317,14 @@ class Controller:
                                 waiter.set()
                             # publish message for listeners
                             await self.msg_queue.put(msg)
+                except (ConnectionError, OSError, EOFError) as e:
+                    self.logger.error(f"[Controller] MAVLink connection lost: {e}")
+                    self.__running.clear()
+                    self.__clock_synchronizer.invalidate()
 
+                    if self.__clock_sync_task is not None:
+                        self.__clock_sync_task.cancel()
+                    break
                 except Exception as e:
                     self.logger.error(f"[Controller] Error in message pump: {e}")
         
@@ -322,30 +336,28 @@ class Controller:
             if self.pub:
                 self.pub.close()
 
-    async def test_single_timesync(self) -> bool:
+    async def sync_clock_once(self) -> bool:
         """
         Send one TIMESYNC request and wait for its matching response.
 
         Returns:
             bool: True if synchronization was successful, False otherwise.
         """
-        loop = asyncio.get_running_loop()
-        t1_ns = time.monotonic_ns()
-        future = loop.create_future()
-        self.__clock_synchronizer.pending_ts1 = t1_ns
-        self.__clock_synchronizer.pending_response = future
-        self.request_timesync(t1_ns)
-        
-        try:
-            await asyncio.wait_for(future, timeout=5.0)
-            self.logger.debug("[Controller] TIMESYNC:Offset (ns):", self.__clock_synchronizer.offset_ns)
-            self.logger.debug("[Controller] TIMESYNC:RTT (ms):", self.__clock_synchronizer.rtt_ns / 1e6)
-            return True
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            self.__clock_synchronizer.pending_ts1 = None
-            self.__clock_synchronizer.pending_response = None
+        async with self.__timesync_lock: # allow only one sync at a time
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            t1_ns = time.monotonic_ns()
+            self.__clock_synchronizer.pending_ts1 = t1_ns
+            self.__clock_synchronizer.pending_response = future
+            
+            try:
+                self.request_timesync(t1_ns)
+                return await asyncio.wait_for(future, timeout=5.0)
+            except asyncio.TimeoutError:
+                return False
+            finally:
+                self.__clock_synchronizer.pending_ts1 = None
+                self.__clock_synchronizer.pending_response = None
             
     async def __aenter__(self):
         await self.start()
@@ -927,23 +939,27 @@ class Controller:
         if message is None:
             self.logger.error("[Controller] Receive GPS data timed out")
             return self.TIMEOUT_ERROR
-        elif message.get('lat') is not None and message.get('lon') is not None and message.get('alt') is not None and message.get('hdg') is not None:
+        elif message.get('lat') is not None and message.get('lon') is not None and message.get('alt') is not None and message.get('hdg') is not None and message.get('relative_alt') is not None:
             self.logger.debug(f"[Controller] Received GPS data: {message['lat']}, {message['lon']}, {message['alt']}, {message['hdg']}")
-            if message is not None:
+            if 'time_boot_ms' in message:
+                timestamp_ms = message['time_boot_ms']
 
-                if normalize_time and 'time_boot_ms' in message and self.offset_ns is not None:
+                if normalize_time:
+                    autopilot_ns = timestamp_ms * 1_000_000
                     # normalize the timestamp using the offset
-                    normalized_timestamp = message['time_boot_ms'] * 1e6 - self.offset_ns
-
-                else:
-                    normalized_timestamp = message['time_boot_ms'] * 1e6  # convert to nanoseconds
+                    local_ns = self.__clock_synchronizer.to_local_time(autopilot_ns)
+                    if local_ns is not None:
+                        timestamp_ms = local_ns // 1_000_000
+                    else:
+                        self.logger.warning("[Controller] Cannot normalize GPS timestamp: clock synchronization unavailable")
+                        return self.BAD_RESPONSE_ERROR
                 self.logger.debug(f"[Controller] GPS Timestamp (system): {message["time_boot_ms"]}")
                 return Coordinate.from_int(
                     latitude_degE7=message['lat'],
                     longitude_degE7=message['lon'],
                     altitude_mm=message['relative_alt'],
                     heading_cdeg=message['hdg'],
-                    timestamp_ms=normalized_timestamp
+                    timestamp_ms=timestamp_ms
                 )
             
             return self.BAD_RESPONSE_ERROR
@@ -1283,7 +1299,25 @@ class Controller:
         Periodically sync the flight controller clock with the system clock.
         """
         while self.__running.is_set():
-            await self.sync_clocks()
+            try:
+                success = await self.sync_clock_once()
+                if not success:
+                    self.logger.warning("[Controller] Clock sync failed, retrying after interval")
+                else:
+                    timesync_update = Message(
+                        topic=f"{self.message_topic}_timesync_update"
+                            if self.message_topic else "timesync_update", 
+                        header={
+                            "offset": self.__clock_synchronizer.offset_ns,
+                            "rtt": self.__clock_synchronizer.rtt_ns,
+                        }
+                    )
+                    await self.msg_queue.put(timesync_update)
+                    self.logger.debug(f"[Controller] Clock sync successful. Offset: {self.__clock_synchronizer.offset_ns}, RTT: {self.__clock_synchronizer.rtt_ns}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.logger.error(f"[Controller] Clock sync error: {e}")
             await asyncio.sleep(self.CLOCK_SYNC_INTERVAL)
 
     def monotonic_time_ns(self) -> int:
@@ -1298,12 +1332,13 @@ class Controller:
         """Get the estimated system time of the connected vehicle since boot. Uses calculated timesync offset.
 
         Returns:
-            int: The approximate time since boot for the connected vehicle. If a timesync offset has not been calculated, returns -1.
+            int: The approximate time since boot for the connected vehicle. If the timesync offset has not been calculated or is stale, returns -1.
         """
-        if self.offset_ns is None:
+        autopilot_ns = self.__clock_synchronizer.to_autopilot_time(time.monotonic_ns())
+        if autopilot_ns is None:
             return -1
         
-        return int((self.monotonic_time_ns() + self.offset_ns) / 1e6)
+        return autopilot_ns // 1_000_000 # to ms
 
     def get_latest_message(self, message_type: MAVMessage) -> dict | None:
         """
@@ -1527,3 +1562,10 @@ class Controller:
         else:
             self.logger.error(f"[Controller] Prearm checks failed to run: {MAVResult.string(res)}")
             return res
+
+class FailFastMavTCP(mavutil.mavtcp):
+    """
+        This raises an EOFError when TCP connection is closed by the peer, preventing potential EOF spam in the terminal.
+    """
+    def handle_eof(self):
+        raise EOFError("MAVLink TCP connection closed by peer")

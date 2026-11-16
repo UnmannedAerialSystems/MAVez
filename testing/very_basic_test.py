@@ -1,27 +1,29 @@
 import asyncio
 import time
+import logging
 
 from MAVez.controller import Controller
+from MAVez.coordinate import Coordinate
 from MAVez.enums.mav_message import MAVMessage
+from MAVez.safe_logger import configure_logging
 
 async def main():
-    async with Controller(timesync=False) as controller:
-        await asyncio.sleep(3)
-        print("active")
-        success = await controller.test_single_timesync()
+    logger = configure_logging(level=logging.DEBUG)
+    async with Controller(timesync=True, logger=logger) as controller:
+        print("\nController started.")
 
-        print("TIMESYNC success:", success)
+        # Allow clock synchronization to initialize
+        await asyncio.sleep(5)
 
-        state = controller.get_state()
+        print("\nMonitoring connection...")
+        print("Stop SITL while this test is running.\n")
 
-        estimated_boot_seconds = (
-            controller._Controller__clock_synchronizer.to_autopilot_time(
-                time.monotonic_ns()
-            ) / 1e9
-        )
+        for i in range(30):
+            if not controller._Controller__running.is_set():
+                print("Connection lost. Ending test.")
+                break
 
-        print("Estimated boot time:", estimated_boot_seconds)
-        print("Position timestamp:", state.position_timestamp)
-        print("Attitude timestamp:", state.attitude_timestamp)
+            print("Attitude age:", controller.get_message_age(MAVMessage.ATTITUDE))
+            await asyncio.sleep(1)
 
 asyncio.run(main())
