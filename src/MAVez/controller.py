@@ -3,7 +3,7 @@
 # Original Author: Theodore Tasman
 # Additional Authors: Taiyo Molessa
 # Creation Date: 2025-01-30
-# Last Modified: 2026-11-13
+# Last Modified: 2026-11-17
 # Organization: PSU UAS
 
 """
@@ -120,7 +120,7 @@ class Controller:
         self.__clock_synchronizer = ClockSynchronizer()
         self.__timesync_lock = asyncio.Lock()
 
-        # clock sync variables
+        # old clock sync variables
         self.timesync = timesync
         self.rtt_ns = None
         self.start_time = time.monotonic_ns()
