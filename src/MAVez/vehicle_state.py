@@ -14,9 +14,9 @@ class Position:
     """
         Position data in meters in north, east, down notation based on a local reference point.
 
-        north (float): distance north in meters from reference
-        east (float): distance east in meters from reference
-        down (float): distance down in meters from reference (positive down, negative up)
+            north (float): distance north in meters from reference
+            east (float): distance east in meters from reference
+            down (float): distance down in meters from reference (positive down, negative up)
     """
     north: float
     east: float
@@ -27,9 +27,9 @@ class Velocity:
     """
         Velocity data in meters per second in north, east, down notation
 
-        north (float): velocity north in m/s
-        east (float): velocity east in m/s
-        down (float): velocity down in m/s
+            north (float): velocity north in m/s
+            east (float): velocity east in m/s
+            down (float): velocity down in m/s
     """
     north: float
     east: float
@@ -40,9 +40,9 @@ class Attitude:
     """
         Attitude data in radians
 
-        roll (float): roll in radians
-        pitch (float): pitch in radians
-        yaw (float): yaw in radians
+            roll (float): roll in radians
+            pitch (float): pitch in radians
+            yaw (float): yaw in radians
     """
     roll: float
     pitch: float
@@ -53,9 +53,9 @@ class AngularVelocity:
     """
         Angular velocity data in radians per second
 
-        roll_rate (float): roll rate in rad/s
-        pitch_rate (float): pitch rate in rad/s
-        yaw_rate (float): yaw rate in rad/s
+            roll_rate (float): roll rate in rad/s
+            pitch_rate (float): pitch rate in rad/s
+            yaw_rate (float): yaw rate in rad/s
     """
     roll_rate: float
     pitch_rate: float
@@ -66,9 +66,9 @@ class GlobalPosition:
     """
         Latitude, longitude, altitude
 
-        latitude (float): in degrees
-        longitude (float): in degrees
-        altitude (float): in meters above mean sea level
+            latitude (float): in degrees
+            longitude (float): in degrees
+            altitude (float): in meters above mean sea level
     """
     latitude: float
     longitude: float
@@ -79,14 +79,14 @@ class VehicleState:
     """
         Represents the current state of the vehicle.
 
-        position (Position): NED in meters
-        velocity (Velocity): NED in m/s
-        attitude (Attitude): roll, pitch, yaw in rad
-        angular_velocity (AngularVelocity): roll_rate, pitch_rate, yaw_rate in rad/s
-        global_position (GlobalPosition): latitude/longitude in degrees and altitude in meters above MSL
-        position_timestamp (float): timestamp in seconds for position
-        attitude_timestamp (float): timestamp in seconds for attitude
-        global_position_timestamp (float): timestamp in seconds for global position
+            position (Position): NED in meters
+            velocity (Velocity): NED in m/s
+            attitude (Attitude): roll, pitch, yaw in rad
+            angular_velocity (AngularVelocity): roll_rate, pitch_rate, yaw_rate in rad/s
+            global_position (GlobalPosition): latitude/longitude in degrees and altitude in meters above MSL
+            position_timestamp (float): timestamp in seconds for position
+            attitude_timestamp (float): timestamp in seconds for attitude
+            global_position_timestamp (float): timestamp in seconds for global position
     """
     position: Position | None = None
     velocity: Velocity | None = None
