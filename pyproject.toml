@@ -16,7 +16,8 @@ dependencies=[
     'pyparsing>=3.2.4',
     'colorlog>=6.9.0',
     'psuuas-lingo>=1.4.0',
-    'geographiclib>=2.1'
+    'geographiclib>=2.1',
+    'scipy>=1.18.1'
     
 ]
 classifiers=[
