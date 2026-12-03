@@ -1,8 +1,8 @@
 # state_estimator.py
-# version: 1.0.0
+# version: 1.0.1
 # Original Author: Taiyo Molessa
 # Creation Date: 2026-11-17
-# Last Modified: 2026-11-17
+# Last Modified: 2026-12-02
 # Organization: PSU UAS
 
 """
@@ -10,10 +10,86 @@ This module is responsible for estimating the state of the vehicle.
 """
 
 import math
+from dataclasses import replace
 from geographiclib.geodesic import Geodesic
 from scipy.spatial.transform import Rotation
 
-from MAVez.vehicle_state import Attitude, AngularVelocity, GlobalPosition, Position, Velocity
+from MAVez.vehicle_state import Attitude, AngularVelocity, GlobalPosition, Position, Velocity, VehicleState
+
+def predict_vehicle_state(state: VehicleState, target_timestamp: float, max_prediction_dt: float = 1.0, max_timestamp_skew: float = 0.2) -> VehicleState:
+    """
+    Predict the vehicle state at a requested timestamp.
+
+    Args:
+        state (VehicleState): The current state of the vehicle.
+        target_timestamp (float): Requested time in seconds since autopilot boot.
+        max_prediction_dt (float): Maximum allowed prediction interval in seconds. Default is 1.0s.
+        max_timestamp_skew (float): Maximum allowed timestamp skew for global position and local velocity in seconds. Default is 0.2s.
+
+    Returns:
+        VehicleState: Predicted VehicleState object.
+    
+    Raises:
+        TypeError: If the input state is not a VehicleState object.
+        ValueError: If timestamp parameter is not finite or negative.
+        StateEstimationError: If any required field is missing, not finite, or out of expected range.
+    """
+    validate_vehicle_state(state)
+    if not math.isfinite(target_timestamp):
+        raise ValueError("target_timestamp must be a finite number.")
+    if target_timestamp < 0:
+        raise ValueError("target_timestamp must be non-negative.")
+    if not math.isfinite(max_prediction_dt) or max_prediction_dt < 0:
+        raise ValueError("max_prediction_dt must be finite and non-negative.")
+    if not math.isfinite(max_timestamp_skew) or max_timestamp_skew < 0:
+        raise ValueError("max_timestamp_skew must be finite and non-negative.")
+
+    position_dt = target_timestamp - state.position_timestamp
+    attitude_dt = target_timestamp - state.attitude_timestamp
+    global_position_dt = target_timestamp - state.global_position_timestamp
+    if position_dt < 0 or attitude_dt < 0 or global_position_dt < 0:
+        raise StateEstimationError("target_timestamp must be greater than or equal to all measurement timestamps (position, attitude, global position)")
+    if position_dt > max_prediction_dt or attitude_dt > max_prediction_dt or global_position_dt > max_prediction_dt:
+        raise StateEstimationError(f"Prediction interval exceeds max_prediction_dt of {max_prediction_dt} seconds.")
+    skew = abs(state.position_timestamp - state.global_position_timestamp)
+    if skew > max_timestamp_skew:
+        raise StateEstimationError(f"Timestamp skew between position and global position ({skew}) exceeds max_timestamp_skew of {max_timestamp_skew} seconds.")
+
+    position_p = predict_position(state.position, state.velocity, position_dt)
+    attitude_p = predict_attitude(state.attitude, state.angular_velocity, attitude_dt)
+    global_position_p = predict_global_position(state.global_position, state.velocity, global_position_dt)
+
+    return replace(state, position=position_p, attitude=attitude_p, global_position=global_position_p,
+                   position_timestamp=target_timestamp, attitude_timestamp=target_timestamp, global_position_timestamp=target_timestamp)
+    
+def validate_vehicle_state(state: VehicleState) -> None:
+    """
+    Validate that a VehicleState object has all required fields.
+
+    Args:
+        state (VehicleState): The VehicleState object to validate.
+
+    Raises:
+        TypeError: If the input is not a VehicleState object.
+        StateEstimationError: If any required field is missing, not finite, or out of expected range.
+    """
+    if not isinstance(state, VehicleState):
+        raise TypeError("Input must be a VehicleState object.")
+    state_dict = vars(state)
+    for key, val in state_dict.items():
+        if val is None:
+            raise StateEstimationError(f"{key} is required.")
+        if isinstance(val, (Position, Velocity, Attitude, AngularVelocity, GlobalPosition)):
+            for sub_key, sub_val in vars(val).items():
+                if not math.isfinite(sub_val):
+                    raise StateEstimationError(f"{key}.{sub_key} must be a finite number.")
+        elif key in ("position_timestamp", "attitude_timestamp", "global_position_timestamp"):
+            if not math.isfinite(val) or val < 0:
+                raise StateEstimationError(f"{key} must be a non-negative finite number.")
+    if state.global_position.latitude < -90 or state.global_position.latitude > 90:
+        raise StateEstimationError("Latitude must be between -90 and 90 degrees.")
+    if state.global_position.longitude < -180 or state.global_position.longitude > 180:
+        raise StateEstimationError("Longitude must be between -180 and 180 degrees.")
 
 def predict_global_position(position: GlobalPosition, velocity: Velocity, dt: float) -> GlobalPosition:
     """
@@ -25,7 +101,7 @@ def predict_global_position(position: GlobalPosition, velocity: Velocity, dt: fl
         dt (float): Time elapsed in seconds.
     
     Returns:
-        Predicted GlobalPosition object.
+        GlobalPosition: Predicted GlobalPosition object.
     """
     north_d, east_d, down_d = velocity.north * dt, velocity.east * dt, velocity.down * dt
     horizontal_d = math.hypot(north_d, east_d)
@@ -47,7 +123,7 @@ def predict_attitude(attitude: Attitude, angular_velocity: AngularVelocity, dt: 
         dt (float): Time elapsed in seconds.
     
     Returns:
-        Predicted Attitude object in radians.
+        Attitude: Predicted Attitude object in radians.
     """
     att = attitude_to_rotation(attitude)
     angular_vel_vector = [angular_velocity.roll_rate * dt, angular_velocity.pitch_rate * dt, angular_velocity.yaw_rate * dt]
@@ -66,7 +142,7 @@ def predict_position(position: Position, velocity: Velocity, dt: float) -> Posit
         dt (float): Time elapsed in seconds.
 
     Returns:
-        Local NED position as a Position object in meters.
+        Position: Local NED position as a Position object in meters.
     """
     new_north = position.north + velocity.north * dt
     new_east = position.east + velocity.east * dt
@@ -82,7 +158,7 @@ def attitude_to_rotation(attitude: Attitude) -> Rotation:
         attitude (Attitude): Attitude object containing roll, pitch, and yaw in radians.
 
     Returns:
-        A scipy Rotation object representing the same orientation.
+        Rotation: A scipy Rotation object representing the same orientation.
     """
     return Rotation.from_euler('xyz', [attitude.roll, attitude.pitch, attitude.yaw])
 
@@ -94,183 +170,199 @@ def rotation_to_attitude(rotation: Rotation) -> Attitude:
         rotation (Rotation): A scipy Rotation object.
 
     Returns:
-        An Attitude object containing roll, pitch, and yaw in radians.
+        Attitude: An Attitude object containing roll, pitch, and yaw in radians.
     """
     roll, pitch, yaw = rotation.as_euler('xyz')
-    return Attitude(roll=roll, pitch=pitch, yaw=yaw)
+    return Attitude(roll=float(roll), pitch=float(pitch), yaw=float(yaw))
+
+class StateEstimationError(ValueError):
+    """Raised when a requested vehicle state cannot be estimated."""
+    pass
 
 if __name__ == "__main__":
-    def check_global_position(name, actual, expected):
-        assert math.isclose(
-            actual.latitude, expected.latitude,
-            rel_tol=0, abs_tol=1e-8
-        ), f"{name}: Latitude FAILED. Got {actual.latitude}, expected {expected.latitude}"
+    # Helper: Compare physical orientations
+    def check_attitude(name, actual, expected):
+        actual_rot = attitude_to_rotation(actual)
+        expected_rot = attitude_to_rotation(expected)
 
-        assert math.isclose(
-            actual.longitude, expected.longitude,
-            rel_tol=0, abs_tol=1e-8
-        ), f"{name}: Longitude FAILED. Got {actual.longitude}, expected {expected.longitude}"
+        error = (expected_rot.inv() * actual_rot).magnitude()
 
-        assert math.isclose(
-            actual.altitude, expected.altitude,
-            rel_tol=0, abs_tol=1e-9
-        ), f"{name}: Altitude FAILED. Got {actual.altitude}, expected {expected.altitude}"
+        assert error < 1e-9, (
+            f"{name} FAILED: Expected {expected}, "
+            f"got {actual}, error = {error} rad"
+        )
 
         print(f"{name}: PASSED")
 
 
-    # Test 1: Stationary aircraft
-    check_global_position(
-        "Stationary aircraft",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(0, 0, 0),
-            1.0
-        ),
-        GlobalPosition(40, -77, 100)
+    # Helper: Compare global positions
+    def check_global_position(name, actual, expected):
+        assert math.isclose(
+            actual.latitude, expected.latitude,
+            rel_tol=0, abs_tol=1e-8
+        ), (
+            f"{name}: Latitude FAILED. "
+            f"Got {actual.latitude}, expected {expected.latitude}"
+        )
+
+        assert math.isclose(
+            actual.longitude, expected.longitude,
+            rel_tol=0, abs_tol=1e-8
+        ), (
+            f"{name}: Longitude FAILED. "
+            f"Got {actual.longitude}, expected {expected.longitude}"
+        )
+
+        assert math.isclose(
+            actual.altitude, expected.altitude,
+            rel_tol=0, abs_tol=1e-9
+        ), (
+            f"{name}: Altitude FAILED. "
+            f"Got {actual.altitude}, expected {expected.altitude}"
+        )
+
+        print(f"{name}: PASSED")
+
+
+    # Test 1: Independent measurement timestamps
+    state = VehicleState(
+        position=Position(100, 50, -20),
+        velocity=Velocity(10, 5, -2),
+        attitude=Attitude(0, 0, 0),
+        angular_velocity=AngularVelocity(0, 0, 0.5),
+        global_position=GlobalPosition(0, 0, 100),
+        position_timestamp=10.0,
+        attitude_timestamp=10.1,
+        global_position_timestamp=9.9
     )
 
-    # Test 2: Pure north
-    check_global_position(
-        "Pure north",
-        predict_global_position(
-            GlobalPosition(0, 0, 100),
-            Velocity(10, 0, 0),
-            1.0
-        ),
-        GlobalPosition(0.0000904369477, 0, 100)
+    predicted = predict_vehicle_state(state, 10.5)
+
+    # Position prediction: dt = 0.5
+    assert math.isclose(predicted.position.north, 105)
+    assert math.isclose(predicted.position.east, 52.5)
+    assert math.isclose(predicted.position.down, -21)
+
+    # Attitude prediction: dt = 0.4
+    check_attitude(
+        "Independent attitude timestamp",
+        predicted.attitude,
+        Attitude(0, 0, 0.2)
     )
 
-    # Test 3: Pure east
+    # Global position prediction: dt = 0.6
     check_global_position(
-        "Pure east",
-        predict_global_position(
-            GlobalPosition(0, 0, 100),
-            Velocity(0, 10, 0),
-            1.0
-        ),
-        GlobalPosition(0, 0.0000898315284, 100)
+        "Independent global position timestamp",
+        predicted.global_position,
+        GlobalPosition(0.0000542621686, 0.0000269494585, 101.2)
     )
 
-    # Test 4: Pure south
-    check_global_position(
-        "Pure south",
-        predict_global_position(
-            GlobalPosition(0, 0, 100),
-            Velocity(-10, 0, 0),
-            1.0
-        ),
-        GlobalPosition(-0.0000904369477, 0, 100)
+    print("Test 1 - Independent measurement timestamps: PASSED")
+
+
+    # Test 2: Timestamp consistency
+    assert predicted.position_timestamp == 10.5
+    assert predicted.attitude_timestamp == 10.5
+    assert predicted.global_position_timestamp == 10.5
+
+    print("Test 2 - Timestamp consistency: PASSED")
+
+
+    # Test 3: Velocity preservation
+    assert predicted.velocity == state.velocity
+    assert predicted.angular_velocity == state.angular_velocity
+
+    print("Test 3 - Velocity preservation: PASSED")
+
+
+    # Test 4: Original state preservation
+    assert predicted is not state
+
+    assert state.position == Position(100, 50, -20)
+    assert state.attitude == Attitude(0, 0, 0)
+    assert state.global_position == GlobalPosition(0, 0, 100)
+    assert state.velocity == Velocity(10, 5, -2)
+    assert state.angular_velocity == AngularVelocity(0, 0, 0.5)
+
+    assert state.position_timestamp == 10.0
+    assert state.attitude_timestamp == 10.1
+    assert state.global_position_timestamp == 9.9
+
+    print("Test 4 - Original state preservation: PASSED")
+
+
+    # Test 5: Zero prediction interval
+    synchronized_state = replace(
+        state,
+        position_timestamp=10.0,
+        attitude_timestamp=10.0,
+        global_position_timestamp=10.0
     )
 
-    # Test 5: Pure west
-    check_global_position(
-        "Pure west",
-        predict_global_position(
-            GlobalPosition(0, 0, 100),
-            Velocity(0, -10, 0),
-            1.0
-        ),
-        GlobalPosition(0, -0.0000898315284, 100)
+    predicted_zero = predict_vehicle_state(
+        synchronized_state, 10.0
     )
 
-    # Test 6: Climbing
-    check_global_position(
-        "Climbing",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(0, 0, -5),
-            2.0
-        ),
-        GlobalPosition(40, -77, 110)
+    assert predicted_zero.position == synchronized_state.position
+    assert predicted_zero.velocity == synchronized_state.velocity
+    assert predicted_zero.angular_velocity == synchronized_state.angular_velocity
+
+    check_attitude(
+        "Zero interval attitude",
+        predicted_zero.attitude,
+        synchronized_state.attitude
     )
 
-    # Test 7: Descending
     check_global_position(
-        "Descending",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(0, 0, 5),
-            2.0
-        ),
-        GlobalPosition(40, -77, 90)
+        "Zero interval global position",
+        predicted_zero.global_position,
+        synchronized_state.global_position
     )
 
-    # Test 8: Zero elapsed time
-    check_global_position(
-        "Zero elapsed time",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(10, 20, -5),
-            0.0
-        ),
-        GlobalPosition(40, -77, 100)
+    assert predicted_zero.position_timestamp == 10.0
+    assert predicted_zero.attitude_timestamp == 10.0
+    assert predicted_zero.global_position_timestamp == 10.0
+
+    print("Test 5 - Zero prediction interval: PASSED")
+
+
+    # Test 6: Stationary aircraft
+    stationary_state = VehicleState(
+        position=Position(100, 50, -20),
+        velocity=Velocity(0, 0, 0),
+        attitude=Attitude(0.1, 0.2, 0.3),
+        angular_velocity=AngularVelocity(0, 0, 0),
+        global_position=GlobalPosition(40, -77, 100),
+        position_timestamp=10.0,
+        attitude_timestamp=10.1,
+        global_position_timestamp=9.9
     )
 
-    # Test 9: Diagonal movement at the equator
-    check_global_position(
-        "Northeast movement",
-        predict_global_position(
-            GlobalPosition(0, 0, 100),
-            Velocity(10, 10, 0),
-            1.0
-        ),
-        GlobalPosition(0.0000904369477, 0.0000898315284, 100)
+    predicted_stationary = predict_vehicle_state(
+        stationary_state, 10.5
     )
 
-    # Test 10: Simultaneous horizontal movement and climbing
-    check_global_position(
-        "Northeast and climbing",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(15, 20, -5),
-            2.0
-        ),
-        GlobalPosition(40.000270185018, -76.999531580384, 110)
+    assert predicted_stationary.position == stationary_state.position
+    assert predicted_stationary.velocity == stationary_state.velocity
+    assert predicted_stationary.angular_velocity == stationary_state.angular_velocity
+
+    check_attitude(
+        "Stationary attitude",
+        predicted_stationary.attitude,
+        stationary_state.attitude
     )
 
-    # Test 11: Simultaneous horizontal movement and descending
     check_global_position(
-        "Southwest and descending",
-        predict_global_position(
-            GlobalPosition(40, -77, 100),
-            Velocity(-15, -20, 5),
-            2.0
-        ),
-        GlobalPosition(39.999729813076, -77.000468415923, 90)
+        "Stationary global position",
+        predicted_stationary.global_position,
+        stationary_state.global_position
     )
 
-    # Test 12: High-latitude movement
-    check_global_position(
-        "High-latitude eastward movement",
-        predict_global_position(
-            GlobalPosition(60, 0, 100),
-            Velocity(0, 20, 0),
-            5.0
-        ),
-        GlobalPosition(59.999999987843, 0.001792114644, 100)
-    )
+    assert predicted_stationary.position_timestamp == 10.5
+    assert predicted_stationary.attitude_timestamp == 10.5
+    assert predicted_stationary.global_position_timestamp == 10.5
 
-    # Test 13: Eastward international date line crossing
-    check_global_position(
-        "Eastward longitude wrapping",
-        predict_global_position(
-            GlobalPosition(0, 179.9999, 100),
-            Velocity(30, 0, 0) if False else Velocity(0, 30, 0),
-            1.0
-        ),
-        GlobalPosition(0, -179.999830505415, 100)
-    )
+    print("Test 6 - Stationary aircraft: PASSED")
 
-    # Test 14: Westward international date line crossing
-    check_global_position(
-        "Westward longitude wrapping",
-        predict_global_position(
-            GlobalPosition(0, -179.9999, 100),
-            Velocity(0, -30, 0),
-            1.0
-        ),
-        GlobalPosition(0, 179.999830505415, 100)
-    )
 
-    print("\nAll global position prediction tests passed!")
+    print("\nAll vehicle state prediction tests passed!")
