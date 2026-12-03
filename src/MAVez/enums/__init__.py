@@ -4,6 +4,7 @@ from MAVez.enums.mav_mission_result import MAVMissionResult
 from MAVez.enums.mav_result import MAVResult
 from MAVez.enums.reposition_loiter_mode import RepositionYawMode
 from MAVez.enums.armed_status import ArmedStatus
+from MAVez.enums.estimation_method import EstimationMethod
 
 __all__ = [
     "MAVLandedState",
@@ -11,5 +12,6 @@ __all__ = [
     "MAVMissionResult",
     "MAVResult",
     "RepositionYawMode",
-    "ArmedStatus"
+    "ArmedStatus",
+    "EstimationMethod"
 ]

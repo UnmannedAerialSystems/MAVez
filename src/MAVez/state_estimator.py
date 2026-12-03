@@ -14,7 +14,8 @@ from dataclasses import replace
 from geographiclib.geodesic import Geodesic
 from scipy.spatial.transform import Rotation
 
-from MAVez.vehicle_state import Attitude, AngularVelocity, GlobalPosition, Position, Velocity, VehicleState
+from MAVez.enums import EstimationMethod
+from MAVez.vehicle_state import Attitude, AngularVelocity, ComponentEstimationMetadata, EstimationMetadata, GlobalPosition, Position, Velocity, VehicleState
 
 def predict_vehicle_state(state: VehicleState, target_timestamp: float, max_prediction_dt: float = 1.0, max_timestamp_skew: float = 0.2) -> VehicleState:
     """
@@ -35,6 +36,9 @@ def predict_vehicle_state(state: VehicleState, target_timestamp: float, max_pred
         StateEstimationError: If any required field is missing, not finite, or out of expected range.
     """
     validate_vehicle_state(state)
+    if state.metadata is not None:
+        raise StateEstimationError("State prediction requires an original measured state, not a predicted or interpolated one.")
+
     if not math.isfinite(target_timestamp):
         raise ValueError("target_timestamp must be a finite number.")
     if target_timestamp < 0:
@@ -52,15 +56,28 @@ def predict_vehicle_state(state: VehicleState, target_timestamp: float, max_pred
     if position_dt > max_prediction_dt or attitude_dt > max_prediction_dt or global_position_dt > max_prediction_dt:
         raise StateEstimationError(f"Prediction interval exceeds max_prediction_dt of {max_prediction_dt} seconds.")
     skew = abs(state.position_timestamp - state.global_position_timestamp)
-    if skew > max_timestamp_skew:
+    if global_position_dt > 0 and skew > max_timestamp_skew:
         raise StateEstimationError(f"Timestamp skew between position and global position ({skew}) exceeds max_timestamp_skew of {max_timestamp_skew} seconds.")
 
-    position_p = predict_position(state.position, state.velocity, position_dt)
-    attitude_p = predict_attitude(state.attitude, state.angular_velocity, attitude_dt)
-    global_position_p = predict_global_position(state.global_position, state.velocity, global_position_dt)
+    position_p = predict_position(state.position, state.velocity, position_dt) if position_dt > 0 else state.position
+    attitude_p = predict_attitude(state.attitude, state.angular_velocity, attitude_dt) if attitude_dt > 0 else state.attitude
+    global_position_p = predict_global_position(state.global_position, state.velocity, global_position_dt) if global_position_dt > 0 else state.global_position
 
+    position_metadata = ComponentEstimationMetadata(method=EstimationMethod.PREDICTED if position_dt > 0 else EstimationMethod.MEASURED, source_timestamps=(state.position_timestamp,))
+    attitude_metadata = ComponentEstimationMetadata(method=EstimationMethod.PREDICTED if attitude_dt > 0 else EstimationMethod.MEASURED, source_timestamps=(state.attitude_timestamp,))
+    global_position_metadata = ComponentEstimationMetadata(method=EstimationMethod.PREDICTED if global_position_dt > 0 else EstimationMethod.MEASURED, source_timestamps=(state.global_position_timestamp,))
+    
+    estimation_metadata = EstimationMetadata(
+        target_timestamp=target_timestamp,
+        position=position_metadata,
+        attitude=attitude_metadata,
+        global_position=global_position_metadata,
+        # Only set global_velocity_timestamp if global position was predicted
+        global_velocity_timestamp=state.position_timestamp if global_position_metadata.method == EstimationMethod.PREDICTED else None
+    )
     return replace(state, position=position_p, attitude=attitude_p, global_position=global_position_p,
-                   position_timestamp=target_timestamp, attitude_timestamp=target_timestamp, global_position_timestamp=target_timestamp)
+                   position_timestamp=target_timestamp, attitude_timestamp=target_timestamp, global_position_timestamp=target_timestamp,
+                   metadata=estimation_metadata)
     
 def validate_vehicle_state(state: VehicleState) -> None:
     """
@@ -75,8 +92,10 @@ def validate_vehicle_state(state: VehicleState) -> None:
     """
     if not isinstance(state, VehicleState):
         raise TypeError("Input must be a VehicleState object.")
-    state_dict = vars(state)
-    for key, val in state_dict.items():
+    required_fields = ("position", "velocity", "attitude", "angular_velocity", "global_position",
+              "position_timestamp", "attitude_timestamp", "global_position_timestamp")
+    for key in required_fields:
+        val = getattr(state, key)
         if val is None:
             raise StateEstimationError(f"{key} is required.")
         if isinstance(val, (Position, Velocity, Attitude, AngularVelocity, GlobalPosition)):
